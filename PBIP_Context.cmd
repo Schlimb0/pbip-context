@@ -11,18 +11,14 @@ rem  data comes from: connector (SQL, Excel, SharePoint, web...), server /
 rem  file path / URL, navigation, parameters, storage mode (Import,
 rem  DirectQuery, Direct Lake...), calculated tables and incremental refresh.
 rem
-rem  Embedded data ("Enter Data" tables) is NOT dumped row by row. Instead:
-rem    - columns with few distinct values (<= MAXD) are listed in full with
-rem      counts (e.g. Age: 18 (40), 19 (35), 20 (25))
-rem    - columns with many distinct values (names, heights...) are summarised
-rem      (distinct count, numeric min/max, a few sample values)
+rem  Everything except the data itself is included. Embedded "Enter Data"
+rem  rows are replaced by their row count and column names. Report visuals,
+rem  pages and bookmarks are reduced to their logic (fields, sorts, filters);
+rem  layout, positions, formatting and themes are left out.
 rem ==========================================================================
 setlocal
 
-rem Max distinct values for a column to be listed in full. Edit to taste.
-set "MAXD=15"
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& { $s=[IO.File]::ReadAllText('%~f0'); $i=$s.IndexOf('#PS'+'START'); & ([scriptblock]::Create($s.Substring($i))) -Root '%~dp0' -Self '%~nx0' -MaxDistinct %MAXD% }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& { $s=[IO.File]::ReadAllText('%~f0'); $i=$s.IndexOf('#PS'+'START'); & ([scriptblock]::Create($s.Substring($i))) -Root '%~dp0' -Self '%~nx0' }"
 
 echo.
 if /i not "%~1"=="/nopause" pause
@@ -30,7 +26,7 @@ endlocal
 exit /b 0
 
 #PSSTART
-param([string]$Root, [string]$Self, [int]$MaxDistinct = 15)
+param([string]$Root, [string]$Self)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Web.Extensions
 
@@ -48,7 +44,8 @@ function Test-InSkippedDir([string]$rel) {
     return $false
 }
 
-# Decode an Enter Data blob (base64 + deflate + JSON rows) and describe it
+# Decode an Enter Data blob (base64 + deflate + JSON rows) and describe its
+# shape only: row count and column names. The values themselves are left out.
 function Get-DataSummary([string]$b64, [string]$after) {
     $bytes = [Convert]::FromBase64String($b64)
     $ms = New-Object IO.MemoryStream (,$bytes)
@@ -65,48 +62,353 @@ function Get-DataSummary([string]$b64, [string]$after) {
             $names += (($p -split '=')[0] -replace '[#"\\]', '').Trim()
         }
     }
-
-    $ncol = 0
+    $ncol = $names.Count
     foreach ($r in $rows) { $n = @($r).Count; if ($n -gt $ncol) { $ncol = $n } }
-    if ($rows.Count -eq 0 -or $ncol -eq 0) { return "EMBEDDED TABLE DATA: 0 rows." }
+    $txt = "EMBEDDED DATA OMITTED (Enter Data table): $($rows.Count) rows, $ncol columns"
+    if ($names.Count -gt 0) { $txt += ': ' + ($names -join ', ') }
+    return $txt
+}
 
-    $lines = New-Object System.Collections.ArrayList
-    [void]$lines.Add("EMBEDDED TABLE DATA SUMMARY: $($rows.Count) rows, $ncol columns. Columns with <= $MaxDistinct distinct values are listed in full with counts; others are summarised (full rows omitted).")
+# ---------------------------------------------------------------------------
+# REPORT FILE SUMMARIES: visuals, pages, bookmarks and report settings are
+# reduced to their logic (fields, sorts, filters, bindings). Layout, position
+# and formatting are dropped.
+# ---------------------------------------------------------------------------
 
-    for ($c = 0; $c -lt $ncol; $c++) {
-        $name = if ($c -lt $names.Count -and $names[$c]) { $names[$c] } else { "Column$($c + 1)" }
-        $counts = @{}
-        $order  = New-Object System.Collections.ArrayList
-        foreach ($r in $rows) {
-            $ra = @($r)
-            $v = if ($c -lt $ra.Count -and $null -ne $ra[$c]) { [string]$ra[$c] } else { '' }
-            if ($counts.ContainsKey($v)) { $counts[$v]++ } else { $counts[$v] = 1; [void]$order.Add($v) }
+# Path getter for parsed JSON: G $obj 'visual' 'query' 0 'field'
+function G($o) {
+    foreach ($k in $args) {
+        if ($null -eq $o) { return $null }
+        if ($k -is [int]) { $a = @($o); if ($k -lt $a.Count) { $o = $a[$k] } else { return $null } }
+        else { $o = Get-JsonValue $o $k }
+    }
+    return $o
+}
+
+function ConvertFrom-JsonText([string]$s) {
+    if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+    try { return $script:Ser.DeserializeObject($s) } catch { return $null }
+}
+
+function Format-TableName([string]$n) {
+    if ($n -match '^[A-Za-z_][A-Za-z0-9_]*$') { return $n }
+    return "'" + $n.Replace("'", "''") + "'"
+}
+
+function Format-Literal([string]$v) {
+    if ($v -match '^(-?[\d.]+)[LDM]$') { return $Matches[1] }
+    return $v
+}
+
+function Format-Ent($x, [hashtable]$alias) {
+    $sr = Get-JsonValue $x 'SourceRef'
+    if ($null -ne $sr) {
+        $en = [string](Get-JsonValue $sr 'Entity')
+        if ($en) { return Format-TableName $en }
+        $s = [string](Get-JsonValue $sr 'Source')
+        if ($alias -and $alias.ContainsKey($s) -and $alias[$s]) { return Format-TableName $alias[$s] }
+        return $s
+    }
+    $pv = Get-JsonValue $x 'PropertyVariationSource'
+    if ($null -ne $pv) { return (Format-Ent (Get-JsonValue $pv 'Expression') $alias) + '[' + [string](Get-JsonValue $pv 'Property') + ']' }
+    return '?'
+}
+
+# Turn a Power BI query expression (field reference, aggregation...) into DAX-like text
+function Format-Expr($e, [hashtable]$alias) {
+    if ($null -eq $e) { return '?' }
+    if ($e -is [string]) { return $e }
+    foreach ($k in 'Column', 'Measure') {
+        $x = Get-JsonValue $e $k
+        if ($null -ne $x) { return (Format-Ent (Get-JsonValue $x 'Expression') $alias) + '[' + [string](Get-JsonValue $x 'Property') + ']' }
+    }
+    $x = Get-JsonValue $e 'Aggregation'
+    if ($null -ne $x) {
+        $fns = 'Sum', 'Average', 'Count', 'Min', 'Max', 'CountDistinct', 'Median', 'StdDev', 'Variance'
+        $f = [int](Get-JsonValue $x 'Function')
+        $fn = if ($f -ge 0 -and $f -lt $fns.Count) { $fns[$f] } else { "Agg$f" }
+        return "$fn(" + (Format-Expr (Get-JsonValue $x 'Expression') $alias) + ')'
+    }
+    $x = Get-JsonValue $e 'HierarchyLevel'
+    if ($null -ne $x) {
+        $h = G $x 'Expression' 'Hierarchy'
+        $he = Get-JsonValue $h 'Expression'
+        $lvl = [string](Get-JsonValue $x 'Level')
+        if ($null -ne (Get-JsonValue $he 'PropertyVariationSource')) { return (Format-Ent $he $alias) + '.' + $lvl }
+        return (Format-Ent $he $alias) + '[' + [string](Get-JsonValue $h 'Hierarchy') + '].' + $lvl
+    }
+    $x = Get-JsonValue $e 'Literal'
+    if ($null -ne $x) { return Format-Literal ([string](Get-JsonValue $x 'Value')) }
+    $x = Get-JsonValue $e 'Arithmetic'
+    if ($null -ne $x) {
+        $ops = '+', '-', '*', '/'
+        $op = $ops[[int](Get-JsonValue $x 'Operator') % 4]
+        return '(' + (Format-Expr (Get-JsonValue $x 'Left') $alias) + " $op " + (Format-Expr (Get-JsonValue $x 'Right') $alias) + ')'
+    }
+    return Short ($script:Ser.Serialize($e)) 200
+}
+
+function Format-Cond($c, [hashtable]$alias) {
+    if ($null -eq $c) { return '' }
+    foreach ($k in 'And', 'Or') {
+        $x = Get-JsonValue $c $k
+        if ($null -ne $x) { return '(' + (Format-Cond (Get-JsonValue $x 'Left') $alias) + " $($k.ToUpper()) " + (Format-Cond (Get-JsonValue $x 'Right') $alias) + ')' }
+    }
+    $x = Get-JsonValue $c 'Not'
+    if ($null -ne $x) { return 'NOT ' + (Format-Cond (Get-JsonValue $x 'Expression') $alias) }
+    $x = Get-JsonValue $c 'In'
+    if ($null -ne $x) {
+        $fs = (@(Get-JsonValue $x 'Expressions') | ForEach-Object { Format-Expr $_ $alias }) -join ', '
+        $rows = @(Get-JsonValue $x 'Values')
+        if ($rows.Count -eq 0 -or $null -eq $rows[0]) { return "$fs IN (top N / table filter)" }
+        $vals = foreach ($row in $rows) {
+            $r = (@($row) | ForEach-Object { Format-Expr $_ $alias }) -join ', '
+            if (@($row).Count -gt 1) { "($r)" } else { $r }
         }
-        $d = $counts.Count
-        if ($d -le $MaxDistinct) {
-            $parts = foreach ($k in ($order | Sort-Object)) {
-                $label = if ($k -eq '') { '(blank)' } else { $k }
-                "$label ($($counts[$k]))"
+        return "$fs IN (" + (@($vals) -join ', ') + ')'
+    }
+    $x = Get-JsonValue $c 'Comparison'
+    if ($null -ne $x) {
+        $ops = '=', '>', '>=', '<', '<='
+        $k = [int](Get-JsonValue $x 'ComparisonKind')
+        $op = if ($k -ge 0 -and $k -lt $ops.Count) { $ops[$k] } else { "op$k" }
+        return (Format-Expr (Get-JsonValue $x 'Left') $alias) + " $op " + (Format-Expr (Get-JsonValue $x 'Right') $alias)
+    }
+    foreach ($k in 'Contains', 'StartsWith', 'EndsWith') {
+        $x = Get-JsonValue $c $k
+        if ($null -ne $x) { return (Format-Expr (Get-JsonValue $x 'Left') $alias) + " $k " + (Format-Expr (Get-JsonValue $x 'Right') $alias) }
+    }
+    $x = Get-JsonValue $c 'Between'
+    if ($null -ne $x) { return (Format-Expr (Get-JsonValue $x 'Expression') $alias) + ' BETWEEN ' + (Format-Expr (Get-JsonValue $x 'LowerBound') $alias) + ' AND ' + (Format-Expr (Get-JsonValue $x 'UpperBound') $alias) }
+    return Short ($script:Ser.Serialize($c)) 300
+}
+
+function Get-AliasMap($q) {
+    $alias = @{}
+    foreach ($fr in @(Get-JsonValue $q 'From')) {
+        if ($null -ne $fr) { $alias[[string](Get-JsonValue $fr 'Name')] = [string](Get-JsonValue $fr 'Entity') }
+    }
+    return $alias
+}
+
+# One filter (filterConfig.filters[] in PBIR, or a legacy filters entry) -> text
+function Format-Filter($f) {
+    $field = Get-JsonValue $f 'field'; if ($null -eq $field) { $field = Get-JsonValue $f 'expression' }
+    $txt = (Format-Expr $field @{})
+    $type = [string](Get-JsonValue $f 'type')
+    if ($type) { $txt += " ($type)" }
+    $flt = Get-JsonValue $f 'filter'
+    $alias = Get-AliasMap $flt
+    $conds = @(foreach ($w in @(Get-JsonValue $flt 'Where')) { if ($null -ne $w) { Format-Cond (Get-JsonValue $w 'Condition') $alias } })
+    if ($conds.Count -gt 0) { $txt += ': ' + ($conds -join ' AND ') } else { $txt += ': no condition set' }
+    $flags = @()
+    if (Get-JsonValue $f 'isHiddenInViewMode') { $flags += 'hidden from viewers' }
+    if (Get-JsonValue $f 'isLockedInViewMode') { $flags += 'locked' }
+    if ($flags.Count -gt 0) { $txt += ' [' + ($flags -join ', ') + ']' }
+    return $txt
+}
+
+function Get-FilterLines($filters, [string]$pad, [string]$label) {
+    foreach ($f in @($filters)) { if ($null -ne $f) { "$pad${label}: " + (Format-Filter $f) } }
+}
+
+# Collect field references used anywhere inside a formatting object (conditional formatting etc.)
+function Get-FieldRefs($o, $acc) {
+    if ($null -eq $o -or $o -is [string]) { return }
+    if ($o -is [System.Collections.Generic.Dictionary[string, object]]) {
+        foreach ($k in 'Column', 'Measure', 'Aggregation', 'HierarchyLevel') {
+            if ($o.ContainsKey($k)) { $t = Format-Expr $o @{}; if (-not $acc.Contains($t)) { [void]$acc.Add($t) }; return }
+        }
+        foreach ($val in $o.Values) { Get-FieldRefs $val $acc }
+    } elseif ($o -is [System.Collections.IEnumerable]) {
+        foreach ($val in $o) { Get-FieldRefs $val $acc }
+    }
+}
+
+function Get-TitleText($vco) {
+    $t = [string](G $vco 'title' 0 'properties' 'text' 'expr' 'Literal' 'Value')
+    if ($t.Length -ge 2 -and $t.StartsWith("'") -and $t.EndsWith("'")) { $t = $t.Substring(1, $t.Length - 2).Replace("''", "'") }
+    return $t
+}
+
+# PBIR visual.json -> summary lines
+function Get-VisualSummary($v) {
+    $name = [string](Get-JsonValue $v 'name')
+    $vis = Get-JsonValue $v 'visual'
+    $grp = [string](Get-JsonValue $v 'parentGroupName')
+    $where = ''; if ($grp) { $where = "; inside group $grp" }
+    if ($null -eq $vis) {
+        $vg = Get-JsonValue $v 'visualGroup'
+        if ($null -ne $vg) { "Visual group: ""$(Get-JsonValue $vg 'displayName')"" (id $name$where)" } else { "Visual $name (no visual definition)" }
+        return
+    }
+    $head = "Visual: $(Get-JsonValue $vis 'visualType')"
+    $title = Get-TitleText (Get-JsonValue $vis 'visualContainerObjects')
+    if ($title) { $head += " ""$title""" }
+    $head += " (id $name$where)"
+    if (Get-JsonValue $v 'isHidden') { $head += ' [hidden]' }
+    $head
+    $qs = G $vis 'query' 'queryState'
+    if ($null -ne $qs) {
+        foreach ($role in $qs.Keys) {
+            $items = foreach ($p in @(G $qs $role 'projections')) {
+                if ($null -eq $p) { continue }
+                $t = Format-Expr (Get-JsonValue $p 'field') @{}
+                $dn = [string](Get-JsonValue $p 'displayName')
+                if ($dn) { $t += " as ""$dn""" }
+                if ((Get-JsonValue $p 'active') -eq $false) { $t += ' (inactive)' }
+                $t
             }
-            [void]$lines.Add("  - ${name}: $d distinct values: " + ($parts -join ', '))
-        } else {
-            $nums = New-Object System.Collections.ArrayList
-            $allNum = $true
-            foreach ($k in $order) {
-                if ($k -eq '') { continue }
-                $x = 0.0
-                if ([double]::TryParse($k, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { [void]$nums.Add($x) } else { $allNum = $false; break }
-            }
-            $info = "$d distinct values (too many to list)"
-            if ($allNum -and $nums.Count -gt 0) {
-                $m = $nums | Measure-Object -Minimum -Maximum
-                $info += ", numeric, min $($m.Minimum), max $($m.Maximum)"
-            }
-            $sample = ($order | Where-Object { $_ -ne '' } | Select-Object -First 3) -join ', '
-            [void]$lines.Add("  - ${name}: $info. Sample: $sample")
+            if (@($items).Count -gt 0) { "  ${role}: " + (@($items) -join ', ') }
         }
     }
-    return ($lines -join "`r`n")
+    $sorts = foreach ($s in @(G $vis 'query' 'sortDefinition' 'sort')) {
+        if ($null -ne $s) { (Format-Expr (Get-JsonValue $s 'field') @{}) + ' ' + [string](Get-JsonValue $s 'direction') }
+    }
+    if (@($sorts).Count -gt 0) { '  Sort: ' + (@($sorts) -join ', ') }
+    Get-FilterLines (G $v 'filterConfig' 'filters') '  ' 'Visual filter'
+    $refs = New-Object System.Collections.ArrayList
+    Get-FieldRefs (Get-JsonValue $vis 'objects') $refs
+    Get-FieldRefs (Get-JsonValue $vis 'visualContainerObjects') $refs
+    if ($refs.Count -gt 0) { '  Formatting driven by fields: ' + ($refs -join ', ') }
+    if ((Get-JsonValue $vis 'drillFilterOtherVisuals') -eq $false) { '  Drill does not filter other visuals' }
+}
+
+# PBIR page.json -> summary lines
+function Get-PageSummary($p) {
+    $head = "Page: ""$(Get-JsonValue $p 'displayName')"" (id $(Get-JsonValue $p 'name'))"
+    if ([string](Get-JsonValue $p 'visibility') -eq 'HiddenInViewMode') { $head += ' [hidden]' }
+    $head
+    $pb = Get-JsonValue $p 'pageBinding'
+    if ($null -ne $pb) {
+        $fields = foreach ($pp in @(Get-JsonValue $pb 'parameters')) { if ($null -ne $pp) { Format-Expr (Get-JsonValue $pp 'fieldExpr') @{} } }
+        $txt = "  Page type: $(Get-JsonValue $pb 'type')"
+        $sc = [string](Get-JsonValue $pb 'referenceScope'); if ($sc) { $txt += " (scope: $sc)" }
+        if (@($fields).Count -gt 0) { $txt += '; fields: ' + (@($fields) -join ', ') }
+        $txt
+    }
+    Get-FilterLines (G $p 'filterConfig' 'filters') '  ' 'Page filter'
+}
+
+# PBIR definition\report.json -> summary lines
+function Get-ReportSummary($r) {
+    'Report-level settings (formatting omitted):'
+    $tc = Get-JsonValue $r 'themeCollection'
+    foreach ($k in 'baseTheme', 'customTheme') {
+        $t = Get-JsonValue $tc $k
+        if ($null -ne $t) { "  ${k}: $(Get-JsonValue $t 'name')" }
+    }
+    Get-FilterLines (G $r 'filterConfig' 'filters') '  ' 'Report filter (all pages)'
+    $set = Get-JsonValue $r 'settings'
+    if ($null -ne $set) {
+        $pairs = foreach ($k in $set.Keys) { if ($set[$k] -is [string] -or $set[$k] -is [bool] -or $set[$k] -is [int]) { "$k=$($set[$k])" } }
+        if (@($pairs).Count -gt 0) { '  Settings: ' + (@($pairs) -join '; ') }
+    }
+}
+
+# PBIR *.bookmark.json -> summary lines
+function Get-BookmarkSummary($b) {
+    "Bookmark: ""$(Get-JsonValue $b 'displayName')"" (id $(Get-JsonValue $b 'name'))"
+    $es = Get-JsonValue $b 'explorationState'
+    $pg = [string](Get-JsonValue $es 'activeSection'); if ($pg) { "  Opens page: $pg" }
+    $o = Get-JsonValue $b 'options'
+    if ($null -ne $o) {
+        $flags = @()
+        if (Get-JsonValue $o 'suppressData') { $flags += 'does not capture data/filters' }
+        if (Get-JsonValue $o 'suppressDisplay') { $flags += 'does not capture display state' }
+        if (Get-JsonValue $o 'suppressActiveSection') { $flags += 'does not change page' }
+        if (Get-JsonValue $o 'applyOnlyToTargetVisuals') { $flags += 'applies only to selected visuals: ' + (@(Get-JsonValue $o 'targetVisualNames') -join ', ') }
+        if ($flags.Count -gt 0) { '  Options: ' + ($flags -join '; ') }
+    }
+    $sec = Get-JsonValue $es 'sections'
+    if ($null -ne $sec) {
+        foreach ($k in $sec.Keys) {
+            $vc = Get-JsonValue $sec[$k] 'visualContainers'
+            $hidden = @()
+            if ($null -ne $vc) { foreach ($vn in $vc.Keys) { if ([string](G $vc[$vn] 'singleVisual' 'display' 'mode') -eq 'hidden') { $hidden += $vn } } }
+            if ($hidden.Count -gt 0) { "  Hides visuals on page ${k}: " + ($hidden -join ', ') }
+        }
+    }
+}
+
+# Legacy single-file report.json (has "sections") -> summary lines
+function Get-LegacyReportSummary($r) {
+    'Legacy report.json (layout and formatting omitted):'
+    Get-FilterLines (ConvertFrom-JsonText ([string](Get-JsonValue $r 'filters'))) '  ' 'Report filter (all pages)'
+    foreach ($sec in @(Get-JsonValue $r 'sections')) {
+        if ($null -eq $sec) { continue }
+        ''
+        $head = "Page: ""$(Get-JsonValue $sec 'displayName')"" (id $(Get-JsonValue $sec 'name'))"
+        $sc = ConvertFrom-JsonText ([string](Get-JsonValue $sec 'config'))
+        if ([string](Get-JsonValue $sc 'visibility') -eq '1') { $head += ' [hidden]' }
+        $head
+        Get-FilterLines (ConvertFrom-JsonText ([string](Get-JsonValue $sec 'filters'))) '  ' 'Page filter'
+        foreach ($vc in @(Get-JsonValue $sec 'visualContainers')) {
+            if ($null -eq $vc) { continue }
+            $c = ConvertFrom-JsonText ([string](Get-JsonValue $vc 'config'))
+            $sv = Get-JsonValue $c 'singleVisual'
+            if ($null -eq $sv) {
+                $g = G $c 'singleVisualGroup' 'displayName'
+                if ($g) { "  Visual group: ""$g""" }
+                continue
+            }
+            $head = "  Visual: $(Get-JsonValue $sv 'visualType')"
+            $title = Get-TitleText (Get-JsonValue $sv 'vcObjects')
+            if ($title) { $head += " ""$title""" }
+            $head += " (id $(Get-JsonValue $c 'name'))"
+            $head
+            $pj = Get-JsonValue $sv 'projections'
+            if ($null -ne $pj) {
+                foreach ($role in $pj.Keys) {
+                    $refs = foreach ($p in @($pj[$role])) { if ($null -ne $p) { [string](Get-JsonValue $p 'queryRef') } }
+                    if (@($refs).Count -gt 0) { "    ${role}: " + (@($refs) -join ', ') }
+                }
+            }
+            $pq = Get-JsonValue $sv 'prototypeQuery'
+            $alias = Get-AliasMap $pq
+            $sorts = foreach ($o in @(Get-JsonValue $pq 'OrderBy')) {
+                if ($null -ne $o) { (Format-Expr (Get-JsonValue $o 'Expression') $alias) + ' ' + $(if ((Get-JsonValue $o 'Direction') -eq 2) { 'Descending' } else { 'Ascending' }) }
+            }
+            if (@($sorts).Count -gt 0) { '    Sort: ' + (@($sorts) -join ', ') }
+            Get-FilterLines (ConvertFrom-JsonText ([string](Get-JsonValue $vc 'filters'))) '    ' 'Visual filter'
+            $fr = New-Object System.Collections.ArrayList
+            Get-FieldRefs (Get-JsonValue $sv 'objects') $fr
+            Get-FieldRefs (Get-JsonValue $sv 'vcObjects') $fr
+            if ($fr.Count -gt 0) { '    Formatting driven by fields: ' + ($fr -join ', ') }
+        }
+    }
+}
+
+# Decide how a file is written to the context file.
+# Returns $null to include the full text, otherwise @{ Note; Text }.
+function Get-FileSummary($item) {
+    $low = $item.Rel.ToLower()
+    $name = $item.File.Name.ToLower()
+    $ext = $item.File.Extension.ToLower()
+    if ($ext -ne '.json') { return $null }
+    if ($name -eq 'diagramlayout.json') { return @{ Note = 'model diagram layout - omitted'; Text = '' } }
+    if ($low -match '(^|\\)staticresources\\') { return @{ Note = 'theme / static resource (formatting only) - omitted'; Text = '' } }
+    if ($name -eq 'mobile.json') { return @{ Note = 'mobile layout - omitted'; Text = '' } }
+    $kind = $null
+    if ($name -eq 'visual.json') { $kind = 'visual' }
+    elseif ($name -eq 'page.json' -and $low.Contains('\pages\')) { $kind = 'page' }
+    elseif ($name.EndsWith('.bookmark.json')) { $kind = 'bookmark' }
+    elseif ($name -eq 'report.json') { $kind = 'report' }
+    if ($null -eq $kind) { return $null }
+    $o = ConvertFrom-JsonText ([IO.File]::ReadAllText($item.File.FullName))
+    if ($null -eq $o) { return $null }
+    try {
+        switch ($kind) {
+            'visual'   { $lines = @(Get-VisualSummary $o); $note = 'visual summarised: fields, sorts, filters; layout and formatting omitted' }
+            'page'     { $lines = @(Get-PageSummary $o); $note = 'page summarised; layout and formatting omitted' }
+            'bookmark' { $lines = @(Get-BookmarkSummary $o); $note = 'bookmark summarised' }
+            'report'   {
+                if ($null -ne (Get-JsonValue $o 'sections')) { $lines = @(Get-LegacyReportSummary $o); $note = 'legacy report summarised: pages, visuals, filters; layout and formatting omitted' }
+                else { $lines = @(Get-ReportSummary $o); $note = 'report settings summarised; formatting omitted' }
+            }
+        }
+    } catch { return $null }
+    return @{ Note = $note; Text = ($lines -join "`r`n") }
 }
 
 # ---------------------------------------------------------------------------
@@ -379,7 +681,7 @@ function Test-MRef([string]$m, [bool[]]$mask, [string]$name) {
 function Get-MSourceLines([string]$m, [string]$self, [string]$pad, [int]$depth, [hashtable]$seen) {
     if ([string]::IsNullOrWhiteSpace($m)) { "${pad}Source: (no query text found)"; return }
     if ($m -match 'Binary\.FromText' -and $m -match 'Binary\.Decompress') {
-        "${pad}Source: Enter Data - rows typed or pasted into Power BI and stored inside the model file itself (column summary is shown with the file contents below)"
+        "${pad}Source: Enter Data - rows typed or pasted into Power BI and stored inside the model file itself (rows omitted; row count and column names are shown with the file contents)"
         return
     }
     $m2 = (($m -split "\r?\n") | Where-Object { $_.Trim() -notmatch '^//' }) -join "`n"
@@ -632,8 +934,11 @@ $nl = "`r`n"
 [void]$sb.Append("# Source folder: $Root$nl#$nl")
 [void]$sb.Append("# Section 1 describes where each table's data comes from. Section 2$nl")
 [void]$sb.Append("# lists the included files. Section 3 contains the full text of each,$nl")
-[void]$sb.Append("# starting with a ""FILE:"" header. Embedded data tables are$nl")
-[void]$sb.Append("# summarised per column instead of dumped row by row.$nl")
+[void]$sb.Append("# starting with a ""FILE:"" header.$nl#$nl")
+[void]$sb.Append("# Everything except the data itself is included. Embedded data rows$nl")
+[void]$sb.Append("# are replaced by their row count and column names. Visuals, pages and$nl")
+[void]$sb.Append("# bookmarks are summarised to their fields, sorts and filters; layout,$nl")
+[void]$sb.Append("# formatting, themes and diagram layout are omitted.$nl")
 [void]$sb.Append("# Skipped: .pbi cache, .git, binary files, and this script.$nl")
 [void]$sb.Append("################################################################$nl$nl")
 Write-Host "Analysing data sources ..."
@@ -648,7 +953,18 @@ foreach ($i in $include) { [void]$sb.Append($i.Rel + $nl) }
 
 $pat = '(Binary\.FromText\(\s*\\?")([A-Za-z0-9+/=]{20,})(\\?")'
 $blobs = 0
+$nSummarised = 0
 foreach ($i in $include) {
+    $fs = $null
+    try { $fs = Get-FileSummary $i } catch { $fs = $null }
+    if ($null -ne $fs) {
+        $nSummarised++
+        [void]$sb.Append("$nl================================================================$nl")
+        [void]$sb.Append("FILE: $($i.Rel)  [$($fs.Note)]$nl")
+        [void]$sb.Append("================================================================$nl")
+        if ($fs.Text) { [void]$sb.Append($fs.Text + $nl) }
+        continue
+    }
     $text = [IO.File]::ReadAllText($i.File.FullName)
     $script:summaries = New-Object System.Collections.ArrayList
     if ($text -match 'Binary\.FromText') {
@@ -660,7 +976,7 @@ foreach ($i in $include) {
             try { $s = Get-DataSummary $m.Groups[2].Value $after }
             catch { $s = "EMBEDDED TABLE DATA: could not decode ($($_.Exception.Message))" }
             [void]$script:summaries.Add($s)
-            $m.Groups[1].Value + '<embedded data omitted - see summary>' + $m.Groups[3].Value
+            $m.Groups[1].Value + '<embedded data omitted>' + $m.Groups[3].Value
         })
     }
     [void]$sb.Append("$nl================================================================$nl")
@@ -673,5 +989,5 @@ foreach ($i in $include) {
 [void]$sb.Append("$nl======== END OF PROJECT CONTEXT ($($include.Count) files included) ========$nl")
 
 [IO.File]::WriteAllText($outPath, $sb.ToString(), (New-Object Text.UTF8Encoding($false)))
-Write-Host "Done. Included $($include.Count) files, skipped $skipped, summarised $blobs embedded data table(s)."
+Write-Host "Done. Included $($include.Count) files ($nSummarised report/visual files summarised), skipped $skipped, omitted data from $blobs embedded table(s)."
 Write-Host "Output: $outPath"
